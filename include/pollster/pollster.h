@@ -93,6 +93,8 @@ public:
 
       if (check_error && ERROR_FAILED(err))
       {
+         common::Pointer<event> rc = this;
+
          if (on_error)
             on_error(err);
 
