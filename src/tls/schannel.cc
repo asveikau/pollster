@@ -132,16 +132,6 @@ struct SChannelFilter : public pollster::Filter
       }
    }
 
-   static int
-   GetWindowsBuild()
-   {
-      struct utsname name;
-      int major, minor, build;
-      uname(&name);
-      sscanf(name.release, "%d.%d.%d", &major, &minor, &build);
-      return build;
-   }
-
    void
    GetCreds(bool server, error *err)
    {
