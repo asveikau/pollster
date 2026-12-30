@@ -206,6 +206,8 @@ struct SChannelFilter : public pollster::Filter
    void
    Initialize(pollster::SslArgs &args, error *err)
    {
+      pollster::ValidateSslArgs(args);
+
       this->server = args.ServerMode;
       Certificate = args.Certificate;
 

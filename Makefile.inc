@@ -117,10 +117,23 @@ LIBPOLLSTER_SRC += \
    $(LIBPOLLSTER_ROOT)src/async/getaddrinfo.cc
 endif
 
+LIBPOLLSTER_SRC += \
+   $(LIBPOLLSTER_ROOT)src/tls/validate.cc
+
 ifeq ($(PLATFORM), darwin)
 ifndef USE_OPENSSL
+DARWIN_MAJOR=$(shell uname -r | sed -e 's/\..*$$//')
+
+LIBPOLLSTER_SRC += \
+   $(LIBPOLLSTER_ROOT)src/tls/macutils.mm
+ifeq ($(shell [ $(DARWIN_MAJOR) -ge 19 ] && echo true),true)
+LIBPOLLSTER_SRC += \
+   $(LIBPOLLSTER_ROOT)src/tls/nwapi.mm
+LDFLAGS += -framework network
+else
 LIBPOLLSTER_SRC += \
    $(LIBPOLLSTER_ROOT)src/tls/securetransport.cc
+endif
 LIBPOLLSTER_CFLAGS += -DHAVE_SSL
 LDFLAGS += -framework Security
 endif

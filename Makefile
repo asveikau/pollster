@@ -27,6 +27,7 @@ depend:
            src/backends/*.cc \
            src/test/*.cc \
            src/tls/*.cc \
+           src/tls/*.mm \
            src/util/*.cc \
         > depend.mk
 

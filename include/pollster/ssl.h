@@ -46,6 +46,9 @@ void
 InitSslLibrary(error *err);
 
 void
+ValidateSslArgs(SslArgs &);
+
+void
 CreateCertificate(
    common::Stream *stream,
    Certificate **output,

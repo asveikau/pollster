@@ -252,6 +252,7 @@ struct OpenSslFilter : public pollster::Filter
       init_library(err);
       ERROR_CHECK(err);
 
+      pollster::ValidateSslArgs(args);
       cb = std::move(args.Callbacks);
 
       if (!(ctx = SSL_CTX_new(args.ServerMode ? TLS_server_method() : TLS_client_method())))
