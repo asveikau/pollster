@@ -76,7 +76,10 @@ struct NwFrameworkFilter : public pollster::Filter
       if (framer)
          nw_release(framer);
       if (conn)
+      {
+         nw_connection_cancel(conn);
          nw_release(conn);
+      }
       if (queue)
          dispatch_release(queue);
    }
