@@ -108,6 +108,8 @@ pollster::ConnectAsync(
                               int error = 0;
                               socklen_t socklen = sizeof(error);
                               common::Pointer<socket_event> sevStrong;
+                              std::shared_ptr<common::SocketHandle> fdStrong;
+                              auto cb = onResult;
 
                               if (getsockopt(fd->Get(), SOL_SOCKET, SO_ERROR, &error, &socklen))
                                  ERROR_SET(err, socket);
@@ -120,11 +122,12 @@ pollster::ConnectAsync(
                               }
 
                               sevStrong = sev;
+                              fdStrong = fd;
 
                               sev->remove(err);
                               ERROR_CHECK(err);
 
-                              onResult(fd, err);
+                              cb(fdStrong, err);
                               ERROR_CHECK(err);
                            exit:;
                            };
