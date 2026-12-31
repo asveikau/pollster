@@ -247,7 +247,7 @@ struct kqueue_backend :
       changelist.resize(0);
       toDelete.resize(0);
 
-      cursor = events - 1;
+      cursor = events;
       last = events + nevents;
 
       if (timeoutInt >= 0 && !fastDelete)
@@ -256,7 +256,7 @@ struct kqueue_backend :
          ERROR_CHECK(err);
       }
 
-      for (cursor++; cursor < last; cursor++)
+      for (; cursor < last; cursor++)
       {
          process(cursor, err);
          ERROR_CHECK(err);
