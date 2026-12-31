@@ -107,7 +107,6 @@ pollster::ConnectAsync(
                            {
                               int error = 0;
                               socklen_t socklen = sizeof(error);
-                              common::Pointer<socket_event> sevStrong;
                               std::shared_ptr<common::SocketHandle> fdStrong;
                               auto cb = onResult;
 
@@ -121,13 +120,9 @@ pollster::ConnectAsync(
                                  goto exit;
                               }
 
-                              sevStrong = sev;
                               fdStrong = fd;
 
-                              sev->remove(err);
-                              ERROR_CHECK(err);
-
-                              cb(fdStrong, err);
+                              cb(fd, err);
                               ERROR_CHECK(err);
                            exit:;
                            };
