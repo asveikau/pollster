@@ -42,33 +42,6 @@ struct SecureTransportFilter : public pollster::Filter
    bool handshakeComplete;
    std::vector<std::pair<std::vector<char>, std::function<void(error*)>>> pendingWrites;
 
-   struct WriteCallback : public std::enable_shared_from_this<WriteCallback>
-   {
-      std::function<void(error *err)> InnerCallback;
-      std::mutex lock;
-      int Count;
-
-      WriteCallback() : Count(0) {}
-
-      std::function<void(error *err)>
-      Wrap()
-      {
-          ++Count;
-          auto p = shared_from_this();
-          return [p] (error *err) -> void { p->Call(err); };
-      }
-
-      void
-      Call(error *err)
-      {
-         common::locker l;
-         l.acquire(lock);
-         if (!--Count)
-            InnerCallback(err);
-      }
-   };
-   std::shared_ptr<WriteCallback> currentWriteCb;
-
    SecureTransportFilter() :
      ssl(nullptr),
      side(kSSLClientSide),
@@ -149,12 +122,14 @@ struct SecureTransportFilter : public pollster::Filter
             auto This = (SecureTransportFilter*)connection;
             if (This->Events.get())
             {
-               auto &currentWriteCb = This->currentWriteCb;
-               This->Events->OnBytesToWrite(data, *len, currentWriteCb.get() ? currentWriteCb->Wrap(): std::function<void(error*)>());
+               This->Events->OnBytesToWrite(data, *len, std::function<void(error*)>());
                return 0;
             }
-            *len = 0;
-            return errSSLWouldBlock;
+            else
+            {
+               *len = 0;
+               return errSSLWouldBlock;
+            }
          }
       );
 
@@ -223,29 +198,17 @@ struct SecureTransportFilter : public pollster::Filter
    void
    Write(const void *buf, size_t len, const std::function<void(error*)> &onComplete, bool locked)
    {
-      std::shared_ptr<WriteCallback> writeCb;
-      std::function<void(error*)> wrappedCb;
       common::locker l;
       error err;
 
       if (!len && !onComplete)
          return;
 
-      if (onComplete)
+      if (!handshakeComplete)
       {
-         try
-         {
-            writeCb = std::make_shared<WriteCallback>();
-            writeCb->InnerCallback = onComplete;
-         }
-         catch (const std::bad_alloc&)
-         {
-            ERROR_SET(&err, nomem);
-         }
+         TryHandshake(&err);
+         ERROR_CHECK(&err);
       }
-
-      if (locked)
-         l.acquire(writeLock);
 
       if (!handshakeComplete)
       {
@@ -269,9 +232,8 @@ struct SecureTransportFilter : public pollster::Filter
          }
       }
 
-      currentWriteCb = writeCb;
-      if (writeCb.get())
-         wrappedCb = writeCb->Wrap();
+      immediateWrite = onComplete ? false : true;
+      ciphertextOut.resize(0);
 
       while (len)
       {
@@ -282,19 +244,50 @@ struct SecureTransportFilter : public pollster::Filter
          buf = (const char*)buf+out;
          len -= out;
       }
-
-      currentWriteCb = std::shared_ptr<WriteCallback>();
-      if (wrappedCb)
+      if (ERROR_FAILED(&writeFailure))
       {
-         wrappedCb(&err);
-         ERROR_CHECK(&err);
+         memcpy(&err, &writeFailure, sizeof(err));
+         memset(&writeFailure, 0, sizeof(writeFailure));
+         goto exit;
+      }
+
+      if (Events.get() && ciphertextOut.size())
+      {
+         Events->OnBytesToWrite(ciphertextOut.data(), ciphertextOut.size(), onComplete);
       }
 
    exit:
+      ciphertextOut.resize(0);
+      ciphertextOut.shrink_to_fit();
+
       if (ERROR_FAILED(&err) && Events.get())
       {
          Events->OnAsyncError(&err);
       }
+   }
+
+   std::vector<char> ciphertextOut;
+   error writeFailure;
+   bool immediateWrite;
+
+   void
+   OnBytesToWrite(const void *buf, size_t len)
+   {
+      if (!handshakeComplete || immediateWrite)
+      {
+         Events->OnBytesToWrite(buf, len, std::function<void(error *)>());
+         return;
+      }
+
+      try
+      {
+         ciphertextOut.insert(ciphertextOut.end(), (const char*)buf, (const char*)buf+len);
+      }
+      catch (const std::bad_alloc &)
+      {
+         ERROR_SET(&writeFailure, nomem);
+      }
+   exit:;
    }
 
    void
