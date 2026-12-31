@@ -45,7 +45,7 @@ specific methods are available.
 TLS support use:
 
 * Windows: SChannel
-* macOS: SecureTransport
+* macOS: network.framework (10.15+), SecureTransport
 * OpenSSL/LibreSSL etc., tested regularly on FreeBSD, OpenBSD, Linux.
 
 [1]: https://github.com/asveikau/pollster/tree/master/include/pollster/pollster.h
