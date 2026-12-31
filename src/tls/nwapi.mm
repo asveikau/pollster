@@ -43,12 +43,23 @@
 
 #include "macutils.h"
 
+namespace { struct NwFrameworkFilter; }
+
+@interface NwFrameworkFilterContextHolder : NSObject
+{
+@public
+   std::weak_ptr<NwFrameworkFilter> context;
+}
+@end
+@implementation NwFrameworkFilterContextHolder
+@end
+
 namespace {
 
 static void
 error_set_nw(error *err, nw_error_t nw_error);
 
-struct NwFrameworkFilter : public pollster::Filter
+struct NwFrameworkFilter : public pollster::Filter, public std::enable_shared_from_this<NwFrameworkFilter>
 {
    dispatch_queue_t queue;
    nw_connection_t conn;
@@ -85,28 +96,23 @@ struct NwFrameworkFilter : public pollster::Filter
    }
 
    static
-   void *
+   std::shared_ptr<NwFrameworkFilter>
    FramerGetContext(nw_framer_t framer)
    {
-      void *r = nullptr;
-
       nw_protocol_options_t framer_options = nw_framer_copy_options(framer);
-
-      r = FramerGetContext(framer_options);
-
+      auto r = FramerGetContext(framer_options);
       nw_release(framer_options);
       return r;
    }
 
    static
-   void *
+   std::shared_ptr<NwFrameworkFilter>
    FramerGetContext(nw_protocol_options_t framer_options)
    {
-      long long ll = 0;
-      NSNumber *n = nw_framer_options_copy_object_value(framer_options, "GCHANDLE");
-      [n getValue:&ll];
-      [n release];
-      return (void*)(uintptr_t)ll;
+      NwFrameworkFilterContextHolder *obj = nw_framer_options_copy_object_value(framer_options, "GCHANDLE");
+      auto r = obj->context.lock();
+      [obj release];
+      return r;
    }
 
    void
@@ -124,13 +130,15 @@ struct NwFrameworkFilter : public pollster::Filter
          {
             // This is called to write ciphertext
             //
-            auto context = (NwFrameworkFilter*)FramerGetContext(framer);
-
-            context->OnFramer(framer);
+            auto context = FramerGetContext(framer);
+            if (context.get())
+               context->OnFramer(framer);
 
             nw_framer_parse_output(framer, 1, message_length, NULL, ^size_t(uint8_t *buffer, size_t buffer_length, bool is_complete2)
             {
-               context->OnBytesToWrite(buffer, buffer_length);
+               auto context = FramerGetContext(framer);
+               if (context.get())
+                  context->OnBytesToWrite(buffer, buffer_length);
                (void)is_complete2;
                (void)message;
                return buffer_length;
@@ -147,9 +155,10 @@ struct NwFrameworkFilter : public pollster::Filter
 
          static nw_framer_start_handler_t framer_start = ^nw_framer_start_result_t(nw_framer_t framer)
          {
-            auto context = (NwFrameworkFilter*)FramerGetContext(framer);
+            auto context = FramerGetContext(framer);
 
-            context->OnFramer(framer);
+            if (context.get())
+               context->OnFramer(framer);
 
             nw_framer_set_output_handler(framer, framer_output_handler);
             nw_framer_set_stop_handler(framer, framer_stop_handler);
@@ -219,7 +228,13 @@ struct NwFrameworkFilter : public pollster::Filter
       nw_protocol_stack_t st = nw_parameters_copy_default_protocol_stack(p);
 
       nw_protocol_options_t framer_options = nw_framer_create_options(framer_definition);
-      nw_framer_options_set_object_value(framer_options, "GCHANDLE", [NSNumber numberWithLongLong:(uintptr_t)this]);
+      auto wrapper = [NwFrameworkFilterContextHolder new];
+      wrapper->context = shared_from_this();
+      nw_framer_options_set_object_value(
+         framer_options,
+         "GCHANDLE", wrapper
+      );
+      [wrapper release];
       nw_protocol_stack_prepend_application_protocol(st, framer_options);
 
       nw_protocol_stack_prepend_application_protocol(st, tls);
@@ -372,6 +387,8 @@ struct NwFrameworkFilter : public pollster::Filter
          return;
       handshakeAttempted = true;
 
+      auto ev = Events;
+
       nw_connection_set_state_changed_handler(conn, ^(nw_connection_state_t status, nw_error_t nw_error)
       {
          error err;
@@ -410,8 +427,8 @@ struct NwFrameworkFilter : public pollster::Filter
          }
 
       exit:
-         if (ERROR_FAILED(&err) && Events.get())
-            Events->OnAsyncError(&err);
+         if (ERROR_FAILED(&err) && ev.get())
+            ev->OnAsyncError(&err);
       });
 
       nw_connection_start(conn);
@@ -489,6 +506,8 @@ struct NwFrameworkFilter : public pollster::Filter
    {
       size_t length = 4096;
 
+      auto ev = Events;
+
       nw_connection_receive(conn, 0, length, ^(dispatch_data_t content, nw_content_context_t ctx, bool is_complete, nw_error_t nw_error)
       {
          error err;
@@ -498,14 +517,14 @@ struct NwFrameworkFilter : public pollster::Filter
             const void *buffer;
             size_t bufferLength;
             dispatch_data_t tmp = dispatch_data_create_map(content, &buffer, &bufferLength);
-            Events->OnBytesReceived(buffer, bufferLength, &err);
+            ev->OnBytesReceived(buffer, bufferLength, &err);
             dispatch_release(tmp);
             ERROR_CHECK(&err);
          }
 
          if (nw_content_context_get_is_final(ctx))
          {
-            Events->OnClosed(&err);
+            ev->OnClosed(&err);
             ERROR_CHECK(&err);
          }
 
@@ -513,8 +532,8 @@ struct NwFrameworkFilter : public pollster::Filter
             ERROR_SET(&err, nw, nw_error);
 
       exit:
-         if (ERROR_FAILED(&err) && Events.get())
-            Events->OnAsyncError(&err);
+         if (ERROR_FAILED(&err) && ev.get())
+            ev->OnAsyncError(&err);
       });
    exit:;
    }
