@@ -103,7 +103,7 @@ pollster::ConnectAsync(
                         [fd, onError, onResult, info] (socket_event *sev, error *err) -> void
                         {
                            sev->on_error = onError;
-                           sev->on_signal = [sev, fd, onResult, info] (error *err) -> void
+                           sev->on_signal = [fd, onResult, info] (error *err) -> void
                            {
                               int error = 0;
                               socklen_t socklen = sizeof(error);

@@ -339,16 +339,6 @@ struct NwFrameworkFilter : public pollster::Filter, public std::enable_shared_fr
          nw_connection_set_queue(conn, queue);
       }
 
-#if 0
-      if (args.Server) ...
-      if (args.Certificate.Get())
-      {
-         status = SSLSetCertificate(ssl, (CFArrayRef)args.Certificate->GetNativeObject());
-         if (status)
-            ERROR_SET(err, osstatus, status);
-      }
-#endif
-
    exit:
       if (listener)
          nw_listener_cancel(listener);
@@ -435,7 +425,6 @@ struct NwFrameworkFilter : public pollster::Filter, public std::enable_shared_fr
 
       if (!framer)
          dispatch_semaphore_wait(framerSem, DISPATCH_TIME_FOREVER);
-   exit:;
    }
 
    std::vector<std::function<void(error*)>> writeCallbacks;
@@ -535,7 +524,6 @@ struct NwFrameworkFilter : public pollster::Filter, public std::enable_shared_fr
          if (ERROR_FAILED(&err) && ev.get())
             ev->OnAsyncError(&err);
       });
-   exit:;
    }
 
    void
