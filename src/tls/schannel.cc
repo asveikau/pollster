@@ -1,5 +1,5 @@
 /*
- Copyright (C) 2020 Andrew Sveikauskas
+ Copyright (C) 2020, 2026, 2027 Andrew Sveikauskas
 
  Permission to use, copy, modify, and distribute this software for any
  purpose with or without fee is hereby granted, provided that the above
@@ -20,10 +20,15 @@
 #include <security.h>
 #include <schannel.h>
 #include <winternl.h>
+#include <ncrypt.h>
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "secur32.lib")
+
+#ifndef XP_SUPPORT
+#pragma comment(lib, "ncrypt.lib")
+#endif
 
 #ifndef SCH_CREDENTIALS_VERSION    // hack for old SDK
 #define SCH_CREDENTIALS_VERSION 5
@@ -71,6 +76,21 @@ typedef struct _SCH_CREDENTIALS
 
 namespace {
 
+void
+error_set_winsec(error *err, SECURITY_STATUS status)
+{
+   if ((status & 0x80000000U))
+   {
+      error_set_win32(err, status);
+   }
+   else if (status)
+   {
+      error_clear(err);
+      memcpy(&err->source, "wsec", MIN(sizeof(err->source), 4));
+      err->code = status;
+   }
+}
+
 struct SChannelFilter : public pollster::Filter
 {
    PSecurityFunctionTable SecInterface;
@@ -115,21 +135,6 @@ struct SChannelFilter : public pollster::Filter
       // XXX: This assumes the implementation of SecInvalidateHandle()
       //
       return handle.dwLower != -1 || handle.dwUpper != -1;
-   }
-
-   void
-   error_set_winsec(error *err, SECURITY_STATUS status)
-   {
-      if ((status & 0x80000000U))
-      {
-         error_set_win32(err, status);
-      }
-      else if (status)
-      {
-         error_clear(err);
-         memcpy(&err->source, "wsec", MIN(sizeof(err->source), 4));
-         err->code = status;
-      }
    }
 
    void
@@ -756,9 +761,18 @@ struct SChannelFilter : public pollster::Filter
 struct Win32Cert : public pollster::Certificate
 {
    PCCERT_CONTEXT ctx;
+   PWSTR keyToken;
+   std::function<void(void)> deleteToken;
 
-   Win32Cert() : ctx(nullptr) {}
-   ~Win32Cert() { if (ctx) CertFreeCertificateContext(ctx); }
+   Win32Cert() : ctx(nullptr), keyToken(nullptr) {}
+   ~Win32Cert()
+   {
+      if (ctx)
+         CertFreeCertificateContext(ctx);
+      if (deleteToken)
+         deleteToken();
+      free(keyToken);
+   }
 
    void *GetNativeObject() { return (void*)ctx; }
 
@@ -937,6 +951,124 @@ ParsePemFile(
 exit:;
 }
 
+#ifdef XP_SUPPORT
+
+static
+SECURITY_STATUS
+(WINAPI *Local_NCryptOpenStorageProvider)
+(
+   NCRYPT_PROV_HANDLE*,
+   PCWSTR,
+   DWORD
+) = nullptr;
+
+static
+SECURITY_STATUS
+(WINAPI *Local_NCryptSetProperty)
+(
+   NCRYPT_HANDLE,
+   PCWSTR,
+   PBYTE,
+   DWORD,
+   DWORD
+) = nullptr;
+
+static
+SECURITY_STATUS
+(WINAPI *Local_NCryptImportKey)
+(
+   NCRYPT_PROV_HANDLE,
+   NCRYPT_KEY_HANDLE,
+   PCWSTR,
+   NCryptBufferDesc *,
+   NCRYPT_KEY_HANDLE *,
+   PBYTE,
+   DWORD,
+   DWORD
+) = nullptr;
+
+static
+SECURITY_STATUS
+(WINAPI *Local_NCryptFinalizeKey)
+(
+   NCRYPT_KEY_HANDLE,
+   DWORD
+) = nullptr;
+
+static
+SECURITY_STATUS
+(WINAPI *Local_NCryptFreeObject)
+(
+   NCRYPT_HANDLE
+) = nullptr;
+
+static
+SECURITY_STATUS
+(WINAPI *Local_NCryptOpenKey)
+(
+  NCRYPT_PROV_HANDLE,
+  NCRYPT_KEY_HANDLE*,
+  PCWSTR,
+  DWORD,
+  DWORD
+) = nullptr;
+
+static
+SECURITY_STATUS
+(WINAPI *Local_NCryptDeleteKey)
+(
+   NCRYPT_KEY_HANDLE,
+   DWORD
+) = nullptr;
+
+static void
+LoadCngLibs(error *err)
+{
+   struct entry
+   {
+      PCSTR Symbol;
+      PVOID *Ptr;
+   };
+   static const struct entry Entries[]
+   {
+#define MAP(X) { #X, (PVOID*)&Local_##X }
+      MAP(NCryptOpenStorageProvider),
+      MAP(NCryptSetProperty),
+      MAP(NCryptImportKey),
+      MAP(NCryptFinalizeKey),
+      MAP(NCryptFreeObject),
+      MAP(NCryptOpenKey),
+      MAP(NCryptDeleteKey),
+#undef MAP
+   };
+   static HMODULE dll = nullptr;
+
+   if (!dll)
+      dll = LoadLibrary(L"ncrypt.dll");
+   if (!dll)
+      ERROR_SET(err, win32, GetLastError());
+
+   for (auto &e : Entries)
+   {
+      *e.Ptr = GetProcAddress(dll, e.Symbol);
+      if (!*e.Ptr)
+         ERROR_SET(err, fmt, "Could not find symbol %s", e.Symbol);
+   }
+exit:;
+}
+
+#define NCryptOpenStorageProvider Local_NCryptOpenStorageProvider
+#define NCryptSetProperty Local_NCryptSetProperty
+#define NCryptImportKey Local_NCryptImportKey
+#define NCryptFinalizeKey Local_NCryptFinalizeKey
+#define NCryptFreeObject Local_NCryptFreeObject
+#define NCryptOpenKey Local_NCryptOpenKey
+#define NCryptDeleteKey Local_NCryptDeleteKey
+
+#else
+#define LoadCngLibs(...) ((void)0)
+#endif
+
 void
 pollster::CreateCertificate(
    common::Stream *stream,
@@ -961,6 +1093,8 @@ pollster::CreateCertificate(
       {
          static const char certLabel[] = "CERTIFICATE";
          static const char rsaKeyLabel[] = "RSA PRIVATE KEY";
+         static const char ecKeyLabel[] = "EC PRIVATE KEY";
+         static const char ecParamsLabel[] = "EC PARAMETERS";
          static const char pkcs8Label[] = "PRIVATE KEY";
 
          HCRYPTPROV prov = 0;
@@ -968,6 +1102,15 @@ pollster::CreateCertificate(
          PCRYPT_PRIVATE_KEY_INFO privateKeyInfo = nullptr;
          PVOID keyData = nullptr;
          DWORD keyLen = 0;
+
+         NCRYPT_PROV_HANDLE ncProv = 0;
+         NCRYPT_KEY_HANDLE ncKey = 0;
+         PSTR *oidCurve = nullptr;
+         CRYPT_ECC_PRIVATE_KEY_INFO *ec = nullptr;
+         PCWSTR blobType = nullptr;
+
+         bool cng = true;  // whether or not try try Vista+ ncrypt api.
+                           // old API only supports RSA.
 
          if (label.size() == sizeof(certLabel)-1 && label == certLabel)
          {
@@ -997,6 +1140,121 @@ pollster::CreateCertificate(
             );
             if (!ret)
                ERROR_SET(err, win32, GetLastError());
+
+            // We can set cng = true and use this constant
+            //
+            blobType = LEGACY_RSAPRIVATE_BLOB;
+
+            // Or we can set this and run on older OSs.
+            //
+            cng = false;
+         }
+         else if (label.size() == sizeof(ecKeyLabel)-1 && label == ecKeyLabel)
+         {
+         ecKey:
+            enum ecc_type
+            {
+               invalid = -1,
+               p256,
+               p384,
+               p521,
+            };
+            static const char *eccOids[] =
+            {
+               szOID_ECC_CURVE_P256,
+               szOID_ECC_CURVE_P384,
+               szOID_ECC_CURVE_P521
+            };
+
+            auto find_ecc = [&] (const char *oid) -> enum ecc_type
+            {
+               int r = 0;
+
+               for (auto eccOid : eccOids)
+               {
+                  if (!strcmp(oid, eccOid))
+                     return (enum ecc_type)r;
+                  ++r;
+               }
+
+               return (enum ecc_type)-1;
+            };
+
+            enum ecc_type eccid = invalid;
+            const char *curve = nullptr;
+
+            DWORD n = 0;
+            auto ret = CryptDecodeObjectEx(
+               X509_ASN_ENCODING,
+               X509_ECC_PRIVATE_KEY,
+               (const BYTE*)payload,
+               len,
+               CRYPT_DECODE_ALLOC_FLAG,
+               nullptr,
+               &ec,
+               &n
+            );
+            if (!ret)
+               ERROR_SET(err, win32, GetLastError());
+
+            if (!curve && oidCurve)
+               curve = *oidCurve;
+            if (!curve)
+               curve = ec->szCurveOid;
+            if (!curve)
+               ERROR_SET(err, unknown, "Could not find curve");
+
+            if ((eccid = find_ecc(curve)) != invalid)
+            {
+               ULONG magic = 0, cbKey = 0;
+               BCRYPT_ECCKEY_BLOB *hdr = nullptr;
+               BYTE *p = nullptr;
+
+               switch (eccid)
+               {
+               case p256:
+                  magic = BCRYPT_ECDSA_PRIVATE_P256_MAGIC;
+                  cbKey = 32;
+                  break;
+               case p384:
+                  magic = BCRYPT_ECDSA_PRIVATE_P384_MAGIC;
+                  cbKey = 48;
+                  break;
+               case p521:
+                  magic = BCRYPT_ECDSA_PRIVATE_P521_MAGIC;
+                  cbKey = 66;
+                  break;
+               default:
+                  ERROR_SET(err, win32, ERROR_NOT_SUPPORTED);
+               }
+
+               if (ec->PublicKey.cbData != 1 + 2*cbKey ||
+                   ec->PublicKey.pbData[0] != 4 ||
+                   ec->PrivateKey.cbData > cbKey)
+                  ERROR_SET(err, win32, ERROR_INVALID_DATA);
+
+               keyLen = sizeof(*hdr) + 3*cbKey;
+               keyData = LocalAlloc(LMEM_ZEROINIT, keyLen);
+               if (!keyData)
+                  ERROR_SET(err, nomem);
+
+               hdr = (BCRYPT_ECCKEY_BLOB*)keyData;
+               hdr->dwMagic = magic;
+               hdr->cbKey = cbKey;
+               p = (PBYTE)keyData + sizeof(*hdr);
+               memcpy(p, ec->PublicKey.pbData+1, 2*cbKey);
+               memcpy(p + 3*cbKey - ec->PrivateKey.cbData, ec->PrivateKey.pbData, ec->PrivateKey.cbData);
+
+               blobType = BCRYPT_ECCPRIVATE_BLOB;
+            }
+            else
+            {
+               ERROR_SET(err, fmt, "Curve OID %s not supported", curve);
+            }
+         }
+         else if (label.size() == sizeof(ecParamsLabel)-1 && label == ecParamsLabel)
+         {
+            // nothing to do.
          }
          else if (label.size() == sizeof(pkcs8Label)-1 && label == pkcs8Label)
          {
@@ -1014,19 +1272,34 @@ pollster::CreateCertificate(
             if (!ret)
                ERROR_SET(err, win32, GetLastError());
 
-            static const char rsaOid[] = szOID_RSA;
-            if (!strncmp(privateKeyInfo->Algorithm.pszObjId, rsaOid, sizeof(rsaOid)-1))
+            if (!strcmp(privateKeyInfo->Algorithm.pszObjId, szOID_RSA_RSA))
             {
                payload = privateKeyInfo->PrivateKey.pbData;
                len = privateKeyInfo->PrivateKey.cbData;
                goto rsaKey;
             }
+            else if (!strcmp(privateKeyInfo->Algorithm.pszObjId, szOID_ECC_PUBLIC_KEY))
+            {
+               DWORD oidCurveLen = 0;
+               auto ret = CryptDecodeObjectEx(
+                  X509_ASN_ENCODING,
+                  X509_OBJECT_IDENTIFIER,
+                  privateKeyInfo->Algorithm.Parameters.pbData,
+                  privateKeyInfo->Algorithm.Parameters.cbData,
+                  CRYPT_DECODE_ALLOC_FLAG,
+                  nullptr,
+                  &oidCurve,
+                  &oidCurveLen
+               );
+               if (!ret)
+                  ERROR_SET(err, win32, GetLastError());
+               payload = privateKeyInfo->PrivateKey.pbData;
+               len = privateKeyInfo->PrivateKey.cbData;
+               goto ecKey;
+            }
             else
             {
-               // TODO: decode X509_ECC_PRIVATE_KEY into CRYPT_ECC_PRIVATE_KEY_INFO struct.
-               // this will ultimately require some CNG work.
-               //
-               ERROR_SET(err, unknown, "Presumed ECC cert?  Not supported at present.");
+               ERROR_SET(err, fmt, "Key OID %s not supported", privateKeyInfo->Algorithm.pszObjId);
             }
          }
          else
@@ -1036,10 +1309,9 @@ pollster::CreateCertificate(
 
          if (keyData)
          {
-            WCHAR token[256] = L"libpollster:";
+            WCHAR token[256] = L"libpollster";
             PWSTR suffix = token + wcslen(token);
-            static WCHAR provName[] = MS_STRONG_PROV_W;
-            auto provType = PROV_RSA_FULL;
+            size_t tokenl = 0;
             static LONG ctr = 0;
 
             _snwprintf(
@@ -1050,34 +1322,131 @@ pollster::CreateCertificate(
                InterlockedIncrement(&ctr)
             );
 
-            CryptAcquireContext(&prov, token, provName, provType, CRYPT_DELETEKEYSET);
-            if (!CryptAcquireContext(&prov, token, provName, provType, CRYPT_NEWKEYSET))
-               ERROR_SET(err, win32, GetLastError());
-            if (!CryptImportKey(prov, (const BYTE*)keyData, keyLen, 0, CRYPT_EXPORTABLE, &hkey))
-               ERROR_SET(err, win32, GetLastError());
-            if (!CertSetCertificateContextProperty(r->ctx, CERT_KEY_PROV_HANDLE_PROP_ID, 0, &prov))
-               ERROR_SET(err, win32, GetLastError());
+            tokenl = (wcslen(token)+1) * sizeof(WCHAR);
+
+            if (r->deleteToken)
+               r->deleteToken();
+            free(r->keyToken);
+            r->keyToken = nullptr;
+            r->deleteToken = std::function<void(void)>();
+
+            r->keyToken = (PWSTR)malloc(tokenl);
+            if (!r->keyToken)
+               ERROR_SET(err, nomem);
+            memcpy(r->keyToken, token, tokenl);
 
             CRYPT_KEY_PROV_INFO provInfo = {0};
 
-            provInfo.pwszContainerName = token;
-            provInfo.pwszProvName = provName;
-            provInfo.dwProvType = provType;
-            provInfo.dwKeySpec = AT_KEYEXCHANGE;
+            if (cng)
+            {
+               SECURITY_STATUS status = 0;
+               DWORD exportPolicy = NCRYPT_ALLOW_EXPORT_FLAG;
+               static WCHAR provName[] = MS_KEY_STORAGE_PROVIDER;
+               NCryptBuffer nameBuf = {0};
+               NCryptBufferDesc params = { NCRYPTBUFFER_VERSION, 1, &nameBuf };
+
+               LoadCngLibs(err);
+               ERROR_CHECK(err);
+
+               auto name = r->keyToken;
+               r->deleteToken = [name] ()
+               {
+                  NCRYPT_PROV_HANDLE p = 0;
+                  NCRYPT_KEY_HANDLE k = 0;
+                  if (NCryptOpenStorageProvider(&p, MS_KEY_STORAGE_PROVIDER, 0))
+                     return;
+                  if (!NCryptOpenKey(p, &k, name, 0, 0) && NCryptDeleteKey(k, 0))
+                     NCryptFreeObject(k);
+                  NCryptFreeObject(p);
+               };
+
+               status = NCryptOpenStorageProvider(&ncProv, provName, 0);
+               if (status)
+                  ERROR_SET(err, winsec, status);
+
+               nameBuf.BufferType = NCRYPTBUFFER_PKCS_KEY_NAME;
+               nameBuf.cbBuffer = (ULONG)((wcslen(token) + 1) * sizeof(WCHAR));
+               nameBuf.pvBuffer = token;
+
+               status = NCryptImportKey(
+                  ncProv,
+                  0,
+                  blobType,
+                  &params,
+                  &ncKey,
+                  (PBYTE)keyData,
+                  keyLen,
+                  NCRYPT_DO_NOT_FINALIZE_FLAG | NCRYPT_OVERWRITE_KEY_FLAG
+               );
+               if (status)
+                  ERROR_SET(err, winsec, status);
+
+               status = NCryptSetProperty(ncKey, NCRYPT_EXPORT_POLICY_PROPERTY,
+                  (PBYTE)&exportPolicy, sizeof(exportPolicy), 0);
+               if (status)
+                  ERROR_SET(err, winsec, status);
+
+               status = NCryptFinalizeKey(ncKey, 0);
+               if (status)
+                  ERROR_SET(err, winsec, status);
+
+               provInfo.pwszContainerName = token;
+               provInfo.pwszProvName = provName;
+               provInfo.dwProvType = 0;
+               provInfo.dwKeySpec = 0;
+            }
+            else
+            {
+               static WCHAR provName[] = MS_STRONG_PROV_W;
+               static const DWORD provType = PROV_RSA_FULL;
+
+               auto name = r->keyToken;
+               r->deleteToken = [name] ()
+               {
+                  HCRYPTPROV prov = 0;
+                  CryptAcquireContext(&prov, name, provName, provType, CRYPT_DELETEKEYSET);
+                  if (prov)
+                     CryptReleaseContext(prov, 0);
+               };
+
+               CryptAcquireContext(&prov, token, provName, provType, CRYPT_DELETEKEYSET);
+               if (!CryptAcquireContext(&prov, token, provName, provType, CRYPT_NEWKEYSET))
+                  ERROR_SET(err, win32, GetLastError());
+               if (!CryptImportKey(prov, (const BYTE*)keyData, keyLen, 0, CRYPT_EXPORTABLE, &hkey))
+                  ERROR_SET(err, win32, GetLastError());
+               if (!CertSetCertificateContextProperty(r->ctx, CERT_KEY_PROV_HANDLE_PROP_ID, 0, &prov))
+                  ERROR_SET(err, win32, GetLastError());
+
+               // After last call, cert context takes ownership of prov.
+               //
+               prov = 0;
+
+               provInfo.pwszContainerName = token;
+               provInfo.pwszProvName = provName;
+               provInfo.dwProvType = provType;
+               provInfo.dwKeySpec = AT_KEYEXCHANGE;
+            }
 
             if (!CertSetCertificateContextProperty(r->ctx, CERT_KEY_PROV_INFO_PROP_ID, 0, &provInfo))
                ERROR_SET(err, win32, GetLastError());
          }
-
       exit:
          if (privateKeyInfo)
             LocalFree(privateKeyInfo);
+         if (oidCurve)
+            LocalFree(oidCurve);
          if (keyData)
             LocalFree(keyData);
          if (hkey)
             CryptDestroyKey(hkey);
          if (prov)
             CryptReleaseContext(prov, 0);
+         if (ec)
+            LocalFree(ec);
+         if (ncKey)
+            NCryptFreeObject(ncKey);
+         if (ncProv)
+            NCryptFreeObject(ncProv);
       },
       err
    );
