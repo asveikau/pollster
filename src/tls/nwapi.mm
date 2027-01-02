@@ -624,24 +624,19 @@ error_set_nw(error *err, nw_error_t nw_error)
    default:
    }
 
+   CFErrorRef cfError = nw_error_copy_cf_error(nw_error);
+   if (cfError)
+   {
+      error_set_cferror(err, cfError);
+      CFRelease(cfError);
+      return;
+   }
+
    err->source = (error_source)(('n' << 24) | ('w' << 16) | domain);
    err->code = code;
    err->context = nullptr;
    err->free_fn = nullptr;
 
-   CFErrorRef cfError = nw_error_copy_cf_error(nw_error);
-   if (cfError)
-   {
-      CFStringRef desc = CFErrorCopyDescription(cfError);
-      if (desc)
-      {
-         auto msg = CFStringGetCStringPtr(desc, kCFStringEncodingUTF8);
-         if (msg)
-            err->context = strdup(msg);
-         CFRelease(desc);
-      }
-      CFRelease(cfError);
-   }
    err->get_string = [] (error *err) -> const char *
    {
       if (err->context)
